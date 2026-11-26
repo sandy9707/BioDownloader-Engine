@@ -1,0 +1,21 @@
+{
+  "name": "biodl-engine",
+  "version": "0.1.0",
+  "description": "BioDownloader dedicated multi-segment CURL downloader and ETag/BGZF/FASTQ/SRA range-repair engine",
+  "bin": {
+    "biodl-fetch": "./bin/biodl-fetch.js"
+  },
+  "scripts": {
+    "test": "node --test tests/engine.test.js"
+  },
+  "keywords": [
+    "bioinformatics",
+    "curl",
+    "bgzf",
+    "bam",
+    "fastq",
+    "sra",
+    "range-repair"
+  ],
+  "license": "MIT"
+}
