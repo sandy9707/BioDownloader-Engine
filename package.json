@@ -1,6 +1,6 @@
 {
   "name": "biodl-engine",
-  "version": "0.1.0",
+  "version": "0.2.0-preview.1",
   "description": "BioDownloader dedicated multi-segment CURL downloader and ETag/BGZF/FASTQ/SRA range-repair engine",
   "bin": {
     "biodl-fetch": "./bin/biodl-fetch.js"

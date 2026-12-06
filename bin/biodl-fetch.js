@@ -37,7 +37,7 @@ function printHelp() {
   console.log(`biodl-fetch v${pkg.version} — BioDownloader 专属 CURL 多分段下载与断点修复内核
 
 用法:
-  biodl-fetch download <URL> -o <PATH> [--segments 6] [--chunk-size 4194304] [--proxy URL] [--resume] [--json]
+  biodl-fetch download <URL> -o <PATH> [--segments 16] [--adaptive|--no-adaptive] [--chunk-size 4194304] [--proxy URL] [--resume] [--json]
   biodl-fetch probe <URL> [--proxy URL] [--json]
   biodl-fetch verify <FILE> [--format auto|bgzf|bam|fastq|gzip|sra] [--md5 HEX] [--expected-size BYTES] [--json]
   biodl-fetch repair <FILE> --url <URL> [--format auto|bgzf|bam|fastq|gzip|sra] [--md5 HEX] [--proxy URL] [--max-patch-bytes 67108864] [--json]
@@ -69,7 +69,8 @@ async function main() {
     result = await downloadMultiSegment({
       url,
       output,
-      segments: flags.segments ? Number(flags.segments) : 6,
+      segments: flags.segments ? Number(flags.segments) : 16,
+      adaptive: flags['no-adaptive'] ? false : flags.adaptive !== 'false',
       chunkSize: flags['chunk-size'] ? Number(flags['chunk-size']) : 4 * 1024 * 1024,
       proxy: flags.proxy || null,
       resume: flags.resume !== 'false',
@@ -77,7 +78,7 @@ async function main() {
       onProgress: (p) => {
         if (!flags.json) {
           const pct = ((p.completedBytes / p.totalBytes) * 100).toFixed(1);
-          process.stdout.write(`\r下载进度: ${pct}% (${p.completedBytes}/${p.totalBytes})`);
+          process.stdout.write(`\r下载进度: ${pct}% (${p.completedBytes}/${p.totalBytes}, conn=${p.connections || 1})`);
         }
       }
     });

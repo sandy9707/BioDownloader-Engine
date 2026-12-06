@@ -5,9 +5,11 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const RETRYABLE_CURL_CODES = new Set([6, 7, 18, 28, 52, 56]);
+const RETRYABLE_CURL_CODES = new Set([6, 7, 18, 28, 35, 52, 55, 56, 97]);
+const THROTTLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
 const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
 const DEFAULT_SEGMENTS = 6;
+const MAX_SEGMENTS = 32;
 
 class EngineError extends Error {
   constructor(code, message, detail = {}) {
@@ -26,13 +28,18 @@ function buildCurlBaseArgs(options = {}) {
     '--no-netrc',
     '--location',
     '--proto', '=http,https',
-    '--connect-timeout', String(options.connectTimeoutSec || 20),
+    '--connect-timeout', String(options.connectTimeoutSec || 15),
+    '--speed-time', String(options.speedTimeSec || 30),
+    '--speed-limit', String(options.speedLimitBps || 1),
     '--max-time', String(options.maxTimeSec || 180)
   ];
+  if (options.http11 !== false) {
+    args.push('--http1.1');
+  }
   if (options.proxy) {
-    args.push('--proxy', options.proxy);
+    args.push('--proxy', options.proxy, '--noproxy', '');
   } else if (options.noProxy) {
-    args.push('--noproxy', '*');
+    args.push('--proxy', '', '--noproxy', '*');
   }
   return args;
 }
@@ -63,12 +70,37 @@ function runCurl(curlBinary, args, { captureStdout = true } = {}) {
   });
 }
 
+function isProxyTunnelStatus(status, statusLine) {
+  return status === 200 && /\bconnection established\b/i.test(statusLine || '');
+}
+
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return 0;
+  const trimmed = String(headerVal).trim();
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec > 0) return Math.min(30000, Math.round(sec * 1000));
+  const at = Date.parse(trimmed);
+  if (Number.isFinite(at) && at > Date.now()) return Math.min(30000, at - Date.now());
+  return 0;
+}
+
 function parseHttpHeaders(rawHeaderText) {
   const blocks = rawHeaderText.split(/\r?\n\r?\n/).filter((b) => /^HTTP\/\d/i.test(b.trim()));
   if (blocks.length === 0) {
     throw new EngineError('HEADER_INVALID', '未收到有效的 HTTP 响应头');
   }
-  const lastBlock = blocks[blocks.length - 1];
+  let chosen = null;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const firstLine = (blocks[i].split(/\r?\n/)[0] || '').trim();
+    const m = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(firstLine);
+    if (!m) continue;
+    const st = Number(m[1]);
+    if (st >= 100 && st < 200) continue;
+    if (isProxyTunnelStatus(st, firstLine)) continue;
+    chosen = blocks[i];
+    break;
+  }
+  const lastBlock = chosen || blocks[blocks.length - 1];
   const lines = lastBlock.split(/\r?\n/);
   const statusLine = lines.shift() || '';
   const statusMatch = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(statusLine);
@@ -84,7 +116,7 @@ function parseHttpHeaders(rawHeaderText) {
     const val = line.slice(idx + 1).trim();
     headers[key] = val;
   }
-  return { status, headers };
+  return { status, statusLine, headers };
 }
 
 function isStrongEtag(etag) {
@@ -93,51 +125,74 @@ function isStrongEtag(etag) {
 
 async function headProbe(url, options = {}) {
   const curlBin = options.curlBinary || 'curl';
-  const args = [
-    ...buildCurlBaseArgs(options),
-    '--head',
-    '--dump-header', '-',
-    '--output', process.platform === 'win32' ? 'NUL' : '/dev/null',
-    '--url', url
-  ];
-  const res = await runCurl(curlBin, args);
-  if (res.code !== 0) {
-    throw new EngineError('PROBE_FAILED', `HEAD 探测失败 (curl=${res.code}): ${res.stderr}`, { exitCode: res.code });
+  const maxAttempts = options.maxAttempts || 5;
+  let lastErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const args = [
+      ...buildCurlBaseArgs(options),
+      '--head',
+      '--dump-header', '-',
+      '--output', process.platform === 'win32' ? 'NUL' : '/dev/null',
+      '--url', url
+    ];
+    const res = await runCurl(curlBin, args);
+    if (res.code !== 0) {
+      lastErr = new EngineError('PROBE_FAILED', `HEAD 探测失败 (curl=${res.code}): ${res.stderr}`, { exitCode: res.code });
+      if (RETRYABLE_CURL_CODES.has(res.code) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, Math.min(5000, 500 * attempt)));
+        continue;
+      }
+      throw lastErr;
+    }
+    const { status, headers } = parseHttpHeaders(res.stdout.toString('latin1'));
+    if (THROTTLE_HTTP_STATUSES.has(status)) {
+      lastErr = new EngineError('HTTP_' + status, `HEAD 探测遇临时错误 HTTP ${status}`, { status });
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, Math.min(8000, 600 * attempt)));
+        continue;
+      }
+      throw lastErr;
+    }
+    if (status >= 400) {
+      throw new EngineError('HTTP_' + status, `源站返回 HTTP ${status}`, { status });
+    }
+    const contentLength = headers['content-length'] && /^\d+$/.test(headers['content-length'])
+      ? Number(headers['content-length'])
+      : null;
+    const etag = headers.etag || null;
+    const acceptRanges = (headers['accept-ranges'] || '').toLowerCase();
+    return {
+      status,
+      size: contentLength,
+      etag,
+      strongEtag: isStrongEtag(etag),
+      acceptRanges: acceptRanges === 'bytes',
+      lastModified: headers['last-modified'] || null
+    };
   }
-  const { status, headers } = parseHttpHeaders(res.stdout.toString('latin1'));
-  if (status >= 400) {
-    throw new EngineError('HTTP_' + status, `源站返回 HTTP ${status}`, { status });
-  }
-  const contentLength = headers['content-length'] && /^\d+$/.test(headers['content-length'])
-    ? Number(headers['content-length'])
-    : null;
-  const etag = headers.etag || null;
-  const acceptRanges = (headers['accept-ranges'] || '').toLowerCase();
-  return {
-    status,
-    size: contentLength,
-    etag,
-    strongEtag: isStrongEtag(etag),
-    acceptRanges: acceptRanges === 'bytes',
-    lastModified: headers['last-modified'] || null
-  };
+  throw lastErr || new EngineError('PROBE_FAILED', 'HEAD 探测重试耗尽');
 }
 
 async function fetchRange(url, start, end, options = {}) {
   const curlBin = options.curlBinary || 'curl';
   const expectedLen = end - start + 1;
-  const maxAttempts = options.maxAttempts || 4;
+  const maxAttempts = options.maxAttempts || 10;
+  const assembled = Buffer.allocUnsafe(expectedLen);
+  let offset = 0;
+  let boundEtag = options.ifMatch || null;
   let lastErr;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  for (let attempt = 1; attempt <= maxAttempts && offset < expectedLen; attempt++) {
+    const reqStart = start + offset;
+    const reqExpected = end - reqStart + 1;
     const args = [
       ...buildCurlBaseArgs(options),
       '--include',
-      '--header', `Range: bytes=${start}-${end}`,
+      '--header', `Range: bytes=${reqStart}-${end}`,
       '--header', 'Accept-Encoding: identity'
     ];
-    if (options.ifMatch) {
-      args.push('--header', `If-Match: ${options.ifMatch}`);
+    if (boundEtag) {
+      args.push('--header', `If-Match: ${boundEtag}`);
     }
     args.push('--url', url);
 
@@ -147,7 +202,7 @@ async function fetchRange(url, start, end, options = {}) {
     }
 
     const raw = res.stdout;
-    // Locate final HTTP header block before body
+    // Locate final HTTP header block before body, skipping 1xx, 3xx, and proxy 200 Connection established
     let sepIdx = -1;
     let searchFrom = 0;
     while (true) {
@@ -157,9 +212,15 @@ async function fetchRange(url, start, end, options = {}) {
       if (/^HTTP\/\d/i.test(candidate.trimStart())) {
         sepIdx = next;
         searchFrom = next + 4;
-        // Stop once we see a non-3xx header block
-        const m = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/m.exec(candidate);
-        if (m && Number(m[1]) < 300 || Number(m[1]) >= 400) break;
+        const firstLine = (candidate.trimStart().split(/\r?\n/)[0] || '').trim();
+        const m = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(firstLine);
+        if (m) {
+          const st = Number(m[1]);
+          if ((st >= 100 && st < 200) || (st >= 300 && st < 400) || isProxyTunnelStatus(st, firstLine)) {
+            continue;
+          }
+          break;
+        }
       } else {
         break;
       }
@@ -167,8 +228,9 @@ async function fetchRange(url, start, end, options = {}) {
 
     if (sepIdx < 0) {
       lastErr = new EngineError('HEADER_INVALID', `分段响应缺少 HTTP 头 (curl=${res.code})`);
+      if (typeof options.onRetry === 'function') options.onRetry({ attempt, code: 'HEADER_INVALID', exitCode: res.code, throttle: false });
       if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 400 * attempt));
+        await new Promise((r) => setTimeout(r, Math.min(8000, 400 * attempt)));
         continue;
       }
       throw lastErr;
@@ -181,6 +243,16 @@ async function fetchRange(url, start, end, options = {}) {
     if (status === 412) {
       throw new EngineError('SOURCE_CHANGED', '源文件 ETag 已变化 (HTTP 412 Precondition Failed)', { status });
     }
+    if (THROTTLE_HTTP_STATUSES.has(status)) {
+      const waitMs = Math.max(parseRetryAfterMs(headers['retry-after']), Math.min(15000, 600 * Math.pow(2, Math.min(attempt - 1, 5))));
+      lastErr = new EngineError('HTTP_' + status, `源站限流或暂时过载 (HTTP ${status})`, { status, retryable: true });
+      if (typeof options.onRetry === 'function') options.onRetry({ attempt, code: 'HTTP_' + status, status, throttle: true, waitMs });
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      throw lastErr;
+    }
     if (status >= 400) {
       throw new EngineError('HTTP_' + status, `源站拒绝分段请求 (HTTP ${status})`, { status });
     }
@@ -188,28 +260,43 @@ async function fetchRange(url, start, end, options = {}) {
       throw new EngineError('RANGE_NOT_SUPPORTED', `源站未返回 206 Partial Content (HTTP ${status})`, { status });
     }
     const crMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(headers['content-range'] || '');
-    if (!crMatch || Number(crMatch[1]) !== start || Number(crMatch[2]) !== end) {
-      throw new EngineError('RANGE_INVALID', `Content-Range 不匹配请求 ${start}-${end}: ${headers['content-range'] || 'none'}`);
+    if (!crMatch || Number(crMatch[1]) !== reqStart || Number(crMatch[2]) !== end) {
+      throw new EngineError('RANGE_INVALID', `Content-Range 不匹配请求 ${reqStart}-${end}: ${headers['content-range'] || 'none'}`);
     }
     if (options.expectedTotalSize && crMatch[3] !== '*' && Number(crMatch[3]) !== options.expectedTotalSize) {
       throw new EngineError('SOURCE_CHANGED', '远程文件总大小已变化');
     }
-    if (options.ifMatch && headers.etag && headers.etag !== options.ifMatch) {
+    if (boundEtag && headers.etag && headers.etag !== boundEtag) {
       throw new EngineError('SOURCE_CHANGED', `分段 ETag 不一致: ${headers.etag}`);
     }
-    if (body.length !== expectedLen) {
-      lastErr = new EngineError('SHORT_BODY', `分段长度不足: 期望 ${expectedLen}, 实际 ${body.length}`);
-      if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 400 * attempt));
-        continue;
-      }
-      throw lastErr;
+    if (!boundEtag && isStrongEtag(headers.etag)) {
+      boundEtag = headers.etag;
+    }
+    if (body.length > reqExpected) {
+      throw new EngineError('BODY_OVERRUN', `分段响应超出请求长度: 期望 <=${reqExpected}, 实际 ${body.length}`);
     }
 
-    return {
-      bytes: body,
-      etag: headers.etag || options.ifMatch || null
-    };
+    // Partial-byte salvage: preserve validated 206 prefix bytes and resume only the remaining gap
+    if (body.length > 0 && (body.length === reqExpected || boundEtag)) {
+      body.copy(assembled, offset);
+      offset += body.length;
+    }
+    if (offset === expectedLen) {
+      return {
+        bytes: assembled,
+        etag: headers.etag || boundEtag || null
+      };
+    }
+
+    lastErr = new EngineError('SHORT_BODY', `分段传输中断，已保全 ${offset}/${expectedLen} 字节 (curl=${res.code})`);
+    if (typeof options.onRetry === 'function') {
+      options.onRetry({ attempt, code: 'SHORT_BODY', exitCode: res.code, salvagedBytes: offset, throttle: false });
+    }
+    if (attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, Math.min(5000, 400 * attempt)));
+      continue;
+    }
+    throw lastErr;
   }
   throw lastErr || new EngineError('CURL_FAILED', '分段请求重试耗尽');
 }
@@ -243,6 +330,7 @@ async function downloadMultiSegment({
   segments = DEFAULT_SEGMENTS,
   chunkSize = DEFAULT_CHUNK_SIZE,
   proxy = null,
+  adaptive = true,
   resume = true,
   force = false,
   curlBinary = 'curl',
@@ -305,38 +393,95 @@ async function downloadMultiSegment({
   }
 
   const fd = await fsp.open(partPath, 'r+');
+  const maxAllowed = Math.max(1, Math.min(MAX_SEGMENTS, Number(segments) || DEFAULT_SEGMENTS, pendingIndices.length || 1));
+  let adaptiveCeiling = maxAllowed;
+  let currentLimit = adaptive ? Math.min(6, maxAllowed) : maxAllowed;
+  let goodBlocks = 0;
+  let stableCeilingBlocks = 0;
+  let lastBackoffAt = 0;
+  let peakLimit = currentLimit;
+  let throttleCount = 0;
   let cursor = 0;
-  const workerCount = Math.max(1, Math.min(segments, pendingIndices.length || 1));
+  let metaDirty = false;
+  let metaWriteChain = Promise.resolve();
+  const flushMeta = () => {
+    if (!metaDirty) return metaWriteChain;
+    metaDirty = false;
+    const snapshot = JSON.stringify(meta);
+    metaWriteChain = metaWriteChain.then(() => fsp.writeFile(metaPath, snapshot));
+    return metaWriteChain;
+  };
 
   try {
-    const runWorker = async () => {
-      while (true) {
-        const idxPos = cursor++;
-        if (idxPos >= pendingIndices.length) break;
-        const chunkIndex = pendingIndices[idxPos];
-        const start = chunkIndex * chunkSize;
-        const end = Math.min(totalSize - 1, start + chunkSize - 1);
-        const result = await fetchRange(url, start, end, {
-          proxy,
-          curlBinary,
-          ifMatch: probe.strongEtag ? probe.etag : null,
-          expectedTotalSize: totalSize
-        });
+    const inFlight = new Set();
+    let fatalError = null;
+    const launchChunk = (chunkIndex) => {
+      const start = chunkIndex * chunkSize;
+      const end = Math.min(totalSize - 1, start + chunkSize - 1);
+      const job = fetchRange(url, start, end, {
+        proxy,
+        curlBinary,
+        ifMatch: probe.strongEtag ? probe.etag : null,
+        expectedTotalSize: totalSize,
+        onRetry: (info) => {
+          if (!adaptive) return;
+          const now = Date.now();
+          if (info.throttle && (!lastBackoffAt || now - lastBackoffAt >= 3000)) {
+            throttleCount++;
+            const prev = currentLimit;
+            currentLimit = Math.max(1, Math.floor(prev / 2));
+            adaptiveCeiling = Math.max(2, Math.min(adaptiveCeiling, Math.max(currentLimit, Math.floor(prev * 0.75))));
+            goodBlocks = 0;
+            stableCeilingBlocks = 0;
+            lastBackoffAt = now;
+          }
+        }
+      }).then(async (result) => {
         await fd.write(result.bytes, 0, result.bytes.length, start);
         meta.completed[chunkIndex] = true;
         meta.updatedAt = new Date().toISOString();
+        metaDirty = true;
         completedBytes += result.bytes.length;
-        await fsp.writeFile(metaPath, JSON.stringify(meta));
+        if (adaptive) {
+          if (++goodBlocks >= 2 && currentLimit < adaptiveCeiling) {
+            currentLimit = Math.min(adaptiveCeiling, currentLimit + 2);
+            peakLimit = Math.max(peakLimit, currentLimit);
+            goodBlocks = 0;
+          } else if (currentLimit >= adaptiveCeiling && adaptiveCeiling < maxAllowed) {
+            if (++stableCeilingBlocks >= 24) {
+              adaptiveCeiling = Math.min(maxAllowed, adaptiveCeiling + 1);
+              currentLimit = adaptiveCeiling;
+              peakLimit = Math.max(peakLimit, currentLimit);
+              stableCeilingBlocks = 0;
+            }
+          }
+        }
+        await flushMeta();
         onProgress({
           completedBytes,
           totalBytes: totalSize,
           chunkIndex,
-          totalChunks
+          totalChunks,
+          connections: currentLimit
         });
-      }
+      }).catch((err) => {
+        if (!fatalError) fatalError = err;
+      }).finally(() => {
+        inFlight.delete(job);
+      });
+      inFlight.add(job);
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    while ((cursor < pendingIndices.length && !fatalError) || inFlight.size > 0) {
+      while (!fatalError && cursor < pendingIndices.length && inFlight.size < currentLimit) {
+        launchChunk(pendingIndices[cursor++]);
+      }
+      if (inFlight.size > 0) {
+        await Promise.race(inFlight);
+      }
+    }
+    await metaWriteChain;
+    if (fatalError) throw fatalError;
     await fd.sync();
   } finally {
     await fd.close();
@@ -347,17 +492,21 @@ async function downloadMultiSegment({
 
   return {
     ok: true,
-    mode: 'multi-segment-curl',
+    mode: adaptive ? 'multi-segment-curl-adaptive' : 'multi-segment-curl',
     output: outPath,
     size: totalSize,
     etag: probe.etag,
-    segments: workerCount,
+    segments: peakLimit,
+    finalSegments: currentLimit,
+    throttleCount,
     chunks: totalChunks
   };
 }
 
 module.exports = {
   EngineError,
+  RETRYABLE_CURL_CODES,
+  parseHttpHeaders,
   headProbe,
   fetchRange,
   downloadMultiSegment

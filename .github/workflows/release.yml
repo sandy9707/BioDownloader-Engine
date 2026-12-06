@@ -22,3 +22,4 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: biodl-engine-*.tgz
+          prerelease: ${{ contains(github.ref_name, '-') }}

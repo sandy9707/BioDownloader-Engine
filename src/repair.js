@@ -93,36 +93,65 @@ async function repairFile({
   }
 
   let fetchedBytes = 0;
-  const fd = await fsp.open(absPath, 'r+');
+  let totalPatches = 0;
+  let currentVerify = initialVerify;
+  const maxPasses = 4;
+
   try {
-    if (st.size !== probe.size) {
-      await fd.truncate(probe.size);
-    }
-    for (const range of rangesToFetch) {
-      const res = await fetchRange(url, range.start, range.end, {
-        proxy,
-        curlBinary,
-        ifMatch: probe.etag,
-        expectedTotalSize: probe.size
+    for (let pass = 1; pass <= maxPasses; pass++) {
+      let ranges = mergeRanges(currentVerify.badRanges || []);
+      ranges = ranges
+        .map((r) => ({ ...r, end: Math.min(probe.size - 1, r.end) }))
+        .filter((r) => r.start <= r.end);
+      if (ranges.length === 0) {
+        break;
+      }
+      const passBytes = ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0);
+      if (fetchedBytes + passBytes > maxPatchBytes) {
+        throw new EngineError(
+          'PATCH_BUDGET_EXCEEDED',
+          `累计待补取字节数 (${fetchedBytes + passBytes}) 超出上限 (${maxPatchBytes})，请改用完整重下`,
+          { totalPatchBytes: fetchedBytes + passBytes, maxPatchBytes }
+        );
+      }
+
+      const fd = await fsp.open(absPath, 'r+');
+      try {
+        const curStat = await fd.stat();
+        if (curStat.size !== probe.size) {
+          await fd.truncate(probe.size);
+        }
+        for (const range of ranges) {
+          const res = await fetchRange(url, range.start, range.end, {
+            proxy,
+            curlBinary,
+            ifMatch: probe.etag,
+            expectedTotalSize: probe.size
+          });
+          await fd.write(res.bytes, 0, res.bytes.length, range.start);
+          fetchedBytes += res.bytes.length;
+          totalPatches++;
+        }
+        await fd.sync();
+      } finally {
+        await fd.close();
+      }
+
+      currentVerify = await verifyFile(absPath, {
+        format,
+        expectedSize: probe.size,
+        md5
       });
-      await fd.write(res.bytes, 0, res.bytes.length, range.start);
-      fetchedBytes += res.bytes.length;
+      if (currentVerify.ok) break;
     }
-    await fd.sync();
   } catch (err) {
-    await fd.close();
     if (backup && fs.existsSync(backupPath)) {
       await fsp.copyFile(backupPath, absPath);
     }
     throw err;
   }
-  await fd.close();
 
-  const finalVerify = await verifyFile(absPath, {
-    format,
-    expectedSize: probe.size,
-    md5
-  });
+  const finalVerify = currentVerify;
 
   if (!finalVerify.ok) {
     if (backup && fs.existsSync(backupPath)) {
@@ -141,7 +170,7 @@ async function repairFile({
   return {
     ok: true,
     repaired: true,
-    patches: rangesToFetch.length,
+    patches: totalPatches,
     fetchedBytes,
     totalBytes: probe.size,
     etag: probe.etag,

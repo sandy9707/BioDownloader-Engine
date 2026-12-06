@@ -10,7 +10,7 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 
-const { downloadMultiSegment } = require('../src/curl-range');
+const { downloadMultiSegment, fetchRange, parseHttpHeaders, RETRYABLE_CURL_CODES } = require('../src/curl-range');
 const { verifyFile, BGZF_EOF_HEX } = require('../src/verify');
 const { repairFile } = require('../src/repair');
 
@@ -197,5 +197,81 @@ test('multi-segment curl download, BGZF/BAM pinpoint verify & repair, FASTQ.gz r
   } finally {
     server.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('proxy 200 Connection established parsing, retryable TLS/proxy codes, partial-byte salvage and 429 backoff', async () => {
+  // 1. Retryable curl exit codes include TLS (35), send (55), proxy handshake (97)
+  for (const code of [6, 7, 18, 28, 35, 52, 55, 56, 97]) {
+    assert.equal(RETRYABLE_CURL_CODES.has(code), true, `expected curl code ${code} to be retryable`);
+  }
+
+  // 2. parseHttpHeaders skips proxy 200 Connection established and selects actual 206 block
+  const rawProxyHdr = [
+    'HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\n',
+    'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/100\r\nETag: "v1"\r\nContent-Length: 10\r\n\r\n'
+  ].join('');
+  const parsed = parseHttpHeaders(rawProxyHdr);
+  assert.equal(parsed.status, 206);
+  assert.equal(parsed.headers.etag, '"v1"');
+
+  // 3. Partial-byte salvage + 429 backoff on live loopback HTTP server
+  const payload = crypto.randomBytes(64 * 1024);
+  const etag = '"salvage-v1"';
+  let reqCount = 0;
+  const startsSeen = [];
+  const server = http.createServer((req, res) => {
+    reqCount++;
+    const rangeHdr = req.headers.range || '';
+    const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHdr);
+    const start = m ? Number(m[1]) : 0;
+    const end = m ? Number(m[2]) : payload.length - 1;
+    startsSeen.push(start);
+    if (reqCount === 1) {
+      // Simulate 429 throttle
+      res.writeHead(429, { 'Retry-After': '1' });
+      res.end('Too Many Requests');
+      return;
+    }
+    if (reqCount === 2) {
+      // Simulate mid-stream connection drop after sending first 16 KiB
+      const fullLen = end - start + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+        'Content-Length': String(fullLen),
+        'ETag': etag
+      });
+      res.write(payload.subarray(start, start + 16384));
+      setTimeout(() => req.socket.destroy(), 20);
+      return;
+    }
+    const slice = payload.subarray(start, end + 1);
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+      'Content-Length': String(slice.length),
+      'ETag': etag
+    });
+    res.end(slice);
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  let throttleSeen = false;
+  let salvagedSeen = 0;
+  try {
+    const out = await fetchRange(`http://127.0.0.1:${port}/partial`, 0, payload.length - 1, {
+      ifMatch: etag,
+      expectedTotalSize: payload.length,
+      onRetry: (ev) => {
+        if (ev.throttle) throttleSeen = true;
+        if (ev.salvagedBytes) salvagedSeen = Math.max(salvagedSeen, ev.salvagedBytes);
+      }
+    });
+    assert.equal(Buffer.compare(out.bytes, payload), 0);
+    assert.equal(throttleSeen, true);
+    assert.equal(salvagedSeen, 16384);
+    assert.deepEqual(startsSeen, [0, 0, 16384]);
+  } finally {
+    server.close();
   }
 });

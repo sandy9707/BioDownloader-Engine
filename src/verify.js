@@ -215,15 +215,23 @@ async function verifyGzipOrFastq(filePath, { checkFastq = false } = {}) {
       const toRead = Math.min(CHUNK, totalBytes - offset);
       const { bytesRead } = await fd.read(buf, 0, toRead, offset);
       if (!bytesRead) break;
-      const slice = buf.subarray(0, bytesRead);
+      const slice = Buffer.from(buf.subarray(0, bytesRead));
       try {
         await new Promise((resolve, reject) => {
-          const onErr = (e) => reject(e);
-          gunzip.once('error', onErr);
-          gunzip.write(slice, (err) => {
+          let settled = false;
+          const finish = (err) => {
+            if (settled) return;
+            settled = true;
             gunzip.off('error', onErr);
             if (err) reject(err);
             else resolve();
+          };
+          const onErr = (e) => finish(e);
+          gunzip.once('error', onErr);
+          gunzip.write(slice, (writeErr) => {
+            if (writeErr) return finish(writeErr);
+            // Force libuv zlib worker to decompress this exact chunk before advancing offset
+            gunzip.flush(zlib.constants.Z_SYNC_FLUSH, () => finish(null));
           });
         });
       } catch (err) {
@@ -237,6 +245,20 @@ async function verifyGzipOrFastq(filePath, { checkFastq = false } = {}) {
             start: winStart,
             end: winEnd,
             reason: `gzip 流损坏 (${err.code || err.message})`
+          }]
+        };
+      }
+      if (checkFastq && fastqError) {
+        const winStart = Math.max(0, offset - CHUNK);
+        const winEnd = Math.min(totalBytes - 1, offset + DEFAULT_REPAIR_WINDOW - 1);
+        return {
+          ok: false,
+          format: 'fastq',
+          totalBytes,
+          badRanges: [{
+            start: winStart,
+            end: winEnd,
+            reason: `FASTQ 解压内容异常 @ ${offset}: ${fastqError}`
           }]
         };
       }
