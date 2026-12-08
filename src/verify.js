@@ -6,6 +6,13 @@ const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const { finished } = require('node:stream/promises');
+const { EngineError } = require('./curl-range');
+
+function checkSignal(signal) {
+  if (signal?.aborted) {
+    throw new EngineError('PAUSED', '已中止');
+  }
+}
 
 const BGZF_EOF_HEX = '1f8b08040000000000ff0600424302001b0003000000000000000000';
 const DEFAULT_REPAIR_WINDOW = 1024 * 1024; // 1 MiB alignment for generic gzip/stream
@@ -22,12 +29,24 @@ function detectFormat(filePath, explicitFormat = 'auto') {
   return 'raw';
 }
 
-async function computeHashes(filePath, algoList = ['md5']) {
+async function computeHashes(filePath, algoList = ['md5'], signal = null) {
+  checkSignal(signal);
   const hashes = Object.fromEntries(algoList.map((k) => [k, crypto.createHash(k)]));
   const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
-  for await (const chunk of stream) {
-    for (const h of Object.values(hashes)) h.update(chunk);
+  const onAbort = () => stream.destroy(new EngineError('PAUSED', '已中止'));
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    for await (const chunk of stream) {
+      checkSignal(signal);
+      for (const h of Object.values(hashes)) h.update(chunk);
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new EngineError('PAUSED', '已中止');
+    throw err;
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
   }
+  checkSignal(signal);
   return Object.fromEntries(Object.entries(hashes).map(([k, h]) => [k, h.digest('hex')]));
 }
 
@@ -36,7 +55,8 @@ async function computeHashes(filePath, algoList = ['md5']) {
  * RFC 1952 header + FEXTRA (0x04) + BC subfield -> BSIZE (total block size - 1).
  * Decompresses each block's deflate payload and verifies CRC32 and ISIZE.
  */
-async function verifyBgzf(filePath) {
+async function verifyBgzf(filePath, signal = null) {
+  checkSignal(signal);
   const st = await fsp.stat(filePath);
   const totalBytes = st.size;
   const fd = await fsp.open(filePath, 'r');
@@ -48,6 +68,7 @@ async function verifyBgzf(filePath) {
   try {
     const headerBuf = Buffer.alloc(18);
     while (offset < totalBytes) {
+      checkSignal(signal);
       const remaining = totalBytes - offset;
       if (remaining < 28) {
         badRanges.push({
@@ -170,7 +191,8 @@ async function verifyBgzf(filePath) {
  * Stream gzip / fastq.gz sequentially in 64 KiB chunks to pinpoint the exact
  * compressed offset where inflate/CRC/ISIZE fails, and optionally validate FASTQ 4-line records.
  */
-async function verifyGzipOrFastq(filePath, { checkFastq = false } = {}) {
+async function verifyGzipOrFastq(filePath, { checkFastq = false, signal = null } = {}) {
+  checkSignal(signal);
   const st = await fsp.stat(filePath);
   const totalBytes = st.size;
   const fd = await fsp.open(filePath, 'r');
@@ -212,6 +234,7 @@ async function verifyGzipOrFastq(filePath, { checkFastq = false } = {}) {
   try {
     const buf = Buffer.allocUnsafe(CHUNK);
     while (offset < totalBytes) {
+      checkSignal(signal);
       const toRead = Math.min(CHUNK, totalBytes - offset);
       const { bytesRead } = await fd.read(buf, 0, toRead, offset);
       if (!bytesRead) break;
@@ -352,23 +375,26 @@ async function verifySra(filePath) {
 }
 
 async function verifyFile(filePath, options = {}) {
+  const signal = options.signal || null;
+  checkSignal(signal);
   const format = detectFormat(filePath, options.format);
   let result;
   if (format === 'bgzf' || format === 'bam') {
-    result = await verifyBgzf(filePath);
+    result = await verifyBgzf(filePath, signal);
     result.format = format;
   } else if (format === 'fastq') {
-    result = await verifyGzipOrFastq(filePath, { checkFastq: true });
+    result = await verifyGzipOrFastq(filePath, { checkFastq: true, signal });
   } else if (format === 'gzip') {
-    result = await verifyGzipOrFastq(filePath, { checkFastq: false });
+    result = await verifyGzipOrFastq(filePath, { checkFastq: false, signal });
   } else if (format === 'sra') {
     result = await verifySra(filePath);
   } else {
     const st = await fsp.stat(filePath);
     result = { ok: true, format: 'raw', totalBytes: st.size, badRanges: [] };
   }
+  checkSignal(signal);
 
-  if (options.expectedSize && result.totalBytes !== options.expectedSize) {
+  if (options.expectedSize !== undefined && options.expectedSize !== null && result.totalBytes !== options.expectedSize) {
     result.ok = false;
     result.sizeMismatch = { expected: options.expectedSize, actual: result.totalBytes };
     if (result.totalBytes < options.expectedSize) {
@@ -381,13 +407,14 @@ async function verifyFile(filePath, options = {}) {
   }
 
   if (options.md5) {
-    const hashes = await computeHashes(filePath, ['md5']);
+    const hashes = await computeHashes(filePath, ['md5'], signal);
     result.md5 = hashes.md5;
     if (hashes.md5 !== options.md5.toLowerCase()) {
       result.ok = false;
       result.md5Mismatch = { expected: options.md5.toLowerCase(), actual: hashes.md5 };
     }
   }
+  checkSignal(signal);
 
   return result;
 }

@@ -3,8 +3,14 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
-const { EngineError, headProbe, fetchRange } = require('./curl-range');
+const { EngineError, headProbe, fetchRange, writeAll } = require('./curl-range');
 const { verifyFile } = require('./verify');
+
+function checkSignal(signal) {
+  if (signal?.aborted) {
+    throw new EngineError('PAUSED', '已中止');
+  }
+}
 
 const DEFAULT_MAX_PATCH_BYTES = 64 * 1024 * 1024; // 64 MiB safety budget
 
@@ -31,13 +37,18 @@ async function repairFile({
   format = 'auto',
   md5 = null,
   proxy = null,
+  ipv4Only = false,
+  caCertificate = null,
   maxPatchBytes = DEFAULT_MAX_PATCH_BYTES,
   backup = true,
-  curlBinary = 'curl'
+  curlBinary = 'curl',
+  signal = null
 }) {
+  checkSignal(signal);
   const absPath = path.resolve(filePath);
-  const st = await fsp.stat(absPath);
-  const probe = await headProbe(url, { proxy, curlBinary });
+  await fsp.stat(absPath);
+  const probe = await headProbe(url, { proxy, ipv4Only, caCertificate, curlBinary, signal });
+  checkSignal(signal);
 
   if (!probe.acceptRanges) {
     throw new EngineError('RANGE_NOT_SUPPORTED', '源站不支持 Accept-Ranges: bytes，无法局部修复');
@@ -52,8 +63,10 @@ async function repairFile({
   const initialVerify = await verifyFile(absPath, {
     format,
     expectedSize: probe.size,
-    md5
+    md5,
+    signal
   });
+  checkSignal(signal);
 
   if (initialVerify.ok) {
     return {
@@ -88,6 +101,7 @@ async function repairFile({
   }
 
   const backupPath = absPath + '.biodl-repair-bak';
+  checkSignal(signal);
   if (backup) {
     await fsp.copyFile(absPath, backupPath);
   }
@@ -98,7 +112,9 @@ async function repairFile({
   const maxPasses = 4;
 
   try {
+    checkSignal(signal);
     for (let pass = 1; pass <= maxPasses; pass++) {
+      checkSignal(signal);
       let ranges = mergeRanges(currentVerify.badRanges || []);
       ranges = ranges
         .map((r) => ({ ...r, end: Math.min(probe.size - 1, r.end) }))
@@ -118,17 +134,24 @@ async function repairFile({
       const fd = await fsp.open(absPath, 'r+');
       try {
         const curStat = await fd.stat();
+        checkSignal(signal);
         if (curStat.size !== probe.size) {
           await fd.truncate(probe.size);
         }
         for (const range of ranges) {
+          checkSignal(signal);
           const res = await fetchRange(url, range.start, range.end, {
             proxy,
+            ipv4Only,
+            caCertificate,
             curlBinary,
             ifMatch: probe.etag,
-            expectedTotalSize: probe.size
+            expectedTotalSize: probe.size,
+            requireStrongEtag: true,
+            signal
           });
-          await fd.write(res.bytes, 0, res.bytes.length, range.start);
+          checkSignal(signal);
+          await writeAll(fd, res.bytes, range.start);
           fetchedBytes += res.bytes.length;
           totalPatches++;
         }
@@ -137,20 +160,25 @@ async function repairFile({
         await fd.close();
       }
 
+      checkSignal(signal);
       currentVerify = await verifyFile(absPath, {
         format,
         expectedSize: probe.size,
-        md5
+        md5,
+        signal
       });
+      checkSignal(signal);
       if (currentVerify.ok) break;
     }
   } catch (err) {
     if (backup && fs.existsSync(backupPath)) {
       await fsp.copyFile(backupPath, absPath);
+      await fsp.rm(backupPath, { force: true }).catch(() => {});
     }
     throw err;
   }
 
+  checkSignal(signal);
   const finalVerify = currentVerify;
 
   if (!finalVerify.ok) {
@@ -164,8 +192,10 @@ async function repairFile({
   }
 
   if (backup && fs.existsSync(backupPath)) {
+    checkSignal(signal);
     await fsp.rm(backupPath, { force: true });
   }
+  checkSignal(signal);
 
   return {
     ok: true,
